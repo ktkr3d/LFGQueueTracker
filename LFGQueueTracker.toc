@@ -1,0 +1,16 @@
+## Interface: 120001
+## Title: LFG Queue Tracker
+## Author: ktkr3d
+## Version: v0.1.0
+## X-Source: https://github.com/ktkr3d/LFGQueueTracker
+## Notes: Displays role counts and shortages for queued LFR, Dungeon Finder, and Event queues.
+## SavedVariables: LFGQueueTrackerDB
+## Category: Dungeons & Raids
+## IconTexture: Interface\Icons\Achievement_Reputation_Kirintor
+
+Libs\LibStub\LibStub.lua
+Libs\CallbackHandler-1.0\CallbackHandler-1.0.lua
+Libs\LibDataBroker-1.1\LibDataBroker-1.1.lua
+Libs\LibDBIcon-1.0\LibDBIcon-1.0.lua
+
+LFGQueueTracker.lua
