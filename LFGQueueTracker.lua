@@ -16,6 +16,7 @@ local DEFAULTS = {
     showElapsed = true,
     showWaitTime = true,
     showQueuedTime = true,
+    useRoleIcons = true,
     locked = false,
     trackRF = true,
     trackLFD = true,
@@ -52,7 +53,14 @@ local isPreviewMode = false
 local queueRows = {}
 local QUEUE_ROW_HEIGHT = 40
 local QUEUE_ROW_SPACING = 2
+local QUEUE_ROW_INDENT = 12
 local UpdateQueueDisplay
+
+local ROLE_ICON_ATLASES = {
+    T = "UI-LFG-RoleIcon-Tank",
+    H = "UI-LFG-RoleIcon-Healer",
+    D = "UI-LFG-RoleIcon-DPS",
+}
 
 local HIDDEN_INSTANCE_TYPES = {
     raid = true,
@@ -68,13 +76,96 @@ local function ApplyLockState()
     frame:EnableMouse(not isLocked)
 end
 
+local measureText = frame:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
+measureText:Hide()
+
+local function MeasureTextWidth(text, fontPath, fontSize, fontFlags)
+    measureText:SetFont(fontPath, fontSize, fontFlags)
+    measureText:SetWidth(0)
+    measureText:SetText(text)
+    return math.ceil(measureText:GetStringWidth())
+end
+
+local function GetDetailColumnLayout(availableWidth)
+    local db = LFGQueueTrackerDB or DEFAULTS
+    local fontSize = db.fontSize or DEFAULTS.fontSize
+    local detailFontSize = math.max(8, fontSize - 2)
+    local detailFontPath, _, detailFontFlags = GameFontHighlightSmall:GetFont()
+    local useIcons = (db.useRoleIcons == nil) and DEFAULTS.useRoleIcons or db.useRoleIcons
+    local showElapsed = (db.showElapsed == nil) and DEFAULTS.showElapsed or db.showElapsed
+    local gap = math.max(6, math.floor(detailFontSize * 0.8))
+
+    local function MeasureRoleWidth(label, sampleCounts)
+        local text = useIcons and (" " .. sampleCounts) or (label .. ": " .. sampleCounts)
+        local width = MeasureTextWidth(text, detailFontPath, detailFontSize, detailFontFlags)
+        if useIcons and ROLE_ICON_ATLASES[label] then
+            width = width + detailFontSize
+        end
+        return width + 2
+    end
+
+    local rawT = MeasureRoleWidth("T", "8/8 (-88)")
+    local rawH = MeasureRoleWidth("H", "8/8 (-88)")
+    local rawD = MeasureRoleWidth("D", "88/88 (-88)")
+    local elapsedWidth = showElapsed and (MeasureTextWidth("(88m ago)", detailFontPath, detailFontSize, detailFontFlags) + 1) or 0
+
+    local rolesWidth = rawT + gap + rawH + gap + rawD
+    local elapsedFitsInline = (not showElapsed) or ((rolesWidth + gap + elapsedWidth) <= availableWidth)
+    local wrapRoles = rolesWidth > availableWidth
+
+    local colT, colH, colD = rawT, rawH, rawD
+    local colGap = gap
+    if wrapRoles and rolesWidth > 0 then
+        local scale = math.max(0.1, availableWidth / rolesWidth)
+        colGap = math.max(2, math.floor(gap * scale))
+        local innerWidth = math.max(3, availableWidth - (colGap * 2))
+        local rawSum = rawT + rawH + rawD
+        colT = math.max(1, math.floor(innerWidth * (rawT / rawSum)))
+        colH = math.max(1, math.floor(innerWidth * (rawH / rawSum)))
+        colD = math.max(1, innerWidth - colT - colH)
+    end
+
+    return {
+        colT = colT,
+        colH = colH,
+        colD = colD,
+        offsetH = colT + colGap,
+        offsetD = colT + colGap + colH + colGap,
+        elapsedFitsInline = elapsedFitsInline,
+        wrapRoles = wrapRoles,
+    }
+end
+
 local function ApplyQueueRowFontSettings(row)
     local db = LFGQueueTrackerDB or DEFAULTS
+    local fontSize = db.fontSize or DEFAULTS.fontSize
+    local detailFontSize = math.max(8, fontSize - 2)
     local fontPath, _, fontFlags = GameFontNormal:GetFont()
-    row.nameText:SetFont(fontPath, db.fontSize or DEFAULTS.fontSize, fontFlags)
+    row.nameText:SetFont(fontPath, fontSize, fontFlags)
     local detailFontPath, _, detailFontFlags = GameFontHighlightSmall:GetFont()
-    row.detailText:SetFont(detailFontPath, math.max(8, (db.fontSize or DEFAULTS.fontSize) - 2), detailFontFlags)
-    row.waitText:SetFont(detailFontPath, math.max(8, (db.fontSize or DEFAULTS.fontSize) - 2), detailFontFlags)
+    row.detailText:SetFont(detailFontPath, detailFontSize, detailFontFlags)
+    row.tankText:SetFont(detailFontPath, detailFontSize, detailFontFlags)
+    row.healerText:SetFont(detailFontPath, detailFontSize, detailFontFlags)
+    row.dpsText:SetFont(detailFontPath, detailFontSize, detailFontFlags)
+    row.elapsedText:SetFont(detailFontPath, detailFontSize, detailFontFlags)
+    row.waitText:SetFont(detailFontPath, detailFontSize, detailFontFlags)
+end
+
+local function ApplyQueueRowDetailLayout(row, layout)
+    row.tankText:ClearAllPoints()
+    row.tankText:SetPoint("TOPLEFT", row.nameText, "BOTTOMLEFT", QUEUE_ROW_INDENT, -2)
+    row.tankText:SetWidth(layout.colT)
+    row.tankText:SetWordWrap(layout.wrapRoles)
+
+    row.healerText:ClearAllPoints()
+    row.healerText:SetPoint("TOPLEFT", row.nameText, "BOTTOMLEFT", QUEUE_ROW_INDENT + layout.offsetH, -2)
+    row.healerText:SetWidth(layout.colH)
+    row.healerText:SetWordWrap(layout.wrapRoles)
+
+    row.dpsText:ClearAllPoints()
+    row.dpsText:SetPoint("TOPLEFT", row.nameText, "BOTTOMLEFT", QUEUE_ROW_INDENT + layout.offsetD, -2)
+    row.dpsText:SetWidth(layout.colD)
+    row.dpsText:SetWordWrap(layout.wrapRoles)
 end
 
 local function ApplyVisualSettings()
@@ -82,11 +173,13 @@ local function ApplyVisualSettings()
     local width = db.width or DEFAULTS.width
     local bgAlpha = (db.bgAlpha == nil) and DEFAULTS.bgAlpha or db.bgAlpha
     local showBorder = (db.showBorder == nil) and DEFAULTS.showBorder or db.showBorder
+    local layout = GetDetailColumnLayout(math.max(60, width - 20 - QUEUE_ROW_INDENT))
 
     frame:SetWidth(width)
     for _, row in ipairs(queueRows) do
         row:SetWidth(width - 10)
         ApplyQueueRowFontSettings(row)
+        ApplyQueueRowDetailLayout(row, layout)
     end
 
     if showBorder then
@@ -128,7 +221,7 @@ local function FormatElapsed(seconds)
 end
 
 local function FormatWaitTime(seconds)
-    if not seconds or seconds <= 0 then
+    if not seconds or seconds < 0 then
         return "?"
     end
     seconds = math.floor(seconds)
@@ -142,10 +235,18 @@ local function FormatWaitTime(seconds)
 end
 
 local function FormatRole(label, cur, total, need)
+    local db = LFGQueueTrackerDB or DEFAULTS
+    local useIcons = (db.useRoleIcons == nil) and DEFAULTS.useRoleIcons or db.useRoleIcons
+    local sep = ": "
+    if useIcons and ROLE_ICON_ATLASES[label] then
+        local size = math.max(8, (db.fontSize or DEFAULTS.fontSize) - 2)
+        label = string.format("|A:%s:%d:%d|a", ROLE_ICON_ATLASES[label], size, size)
+        sep = " "
+    end
     if need > 0 then
-        return string.format("|cffffffff%s: %d/%d|r |cffff4040(-%d)|r", label, cur, total, need)
+        return string.format("|cffffffff%s%s%d/%d|r |cffff4040(-%d)|r", label, sep, cur, total, need)
     else
-        return string.format("|cff40ff40%s: %d/%d|r", label, cur, total)
+        return string.format("|cff40ff40%s%s%d/%d|r", label, sep, cur, total)
     end
 end
 
@@ -233,11 +334,31 @@ local function CreateQueueRow(index)
     row.nameText:SetWordWrap(true)
 
     row.detailText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-    row.detailText:SetPoint("TOPLEFT", row.nameText, "BOTTOMLEFT", 0, -2)
+    row.detailText:SetPoint("TOPLEFT", row.nameText, "BOTTOMLEFT", QUEUE_ROW_INDENT, -2)
     row.detailText:SetPoint("TOPRIGHT", row.nameText, "BOTTOMRIGHT", 0, -2)
     row.detailText:SetJustifyH("LEFT")
     row.detailText:SetJustifyV("TOP")
     row.detailText:SetWordWrap(true)
+
+    row.tankText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    row.tankText:SetJustifyH("LEFT")
+    row.tankText:SetJustifyV("TOP")
+    row.tankText:SetWordWrap(false)
+
+    row.healerText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    row.healerText:SetJustifyH("LEFT")
+    row.healerText:SetJustifyV("TOP")
+    row.healerText:SetWordWrap(false)
+
+    row.dpsText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    row.dpsText:SetJustifyH("LEFT")
+    row.dpsText:SetJustifyV("TOP")
+    row.dpsText:SetWordWrap(false)
+
+    row.elapsedText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    row.elapsedText:SetJustifyH("RIGHT")
+    row.elapsedText:SetJustifyV("TOP")
+    row.elapsedText:SetWordWrap(false)
 
     row.waitText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     row.waitText:SetPoint("TOPLEFT", row.detailText, "BOTTOMLEFT", 0, -2)
@@ -269,8 +390,11 @@ end
 
 local function RenderQueueEntries(entries, showElapsed)
     local db = LFGQueueTrackerDB or DEFAULTS
+    local width = db.width or DEFAULTS.width
     local showWaitTime = (db.showWaitTime == nil) and DEFAULTS.showWaitTime or db.showWaitTime
     local showQueuedTime = (db.showQueuedTime == nil) and DEFAULTS.showQueuedTime or db.showQueuedTime
+    local detailFontSize = math.max(8, (db.fontSize or DEFAULTS.fontSize) - 2)
+    local layout = GetDetailColumnLayout(math.max(60, width - 20 - QUEUE_ROW_INDENT))
     local now = GetTime()
     local yOffset = -10
     local contentHeight = 0
@@ -279,7 +403,8 @@ local function RenderQueueEntries(entries, showElapsed)
         local row = queueRows[index] or CreateQueueRow(index)
         row:ClearAllPoints()
         row:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, yOffset)
-        row:SetWidth((LFGQueueTrackerDB.width or DEFAULTS.width) - 10)
+        row:SetWidth(width - 10)
+        ApplyQueueRowDetailLayout(row, layout)
         row.category = entry.category
         row.dungeonID = entry.dungeonID
         row.instanceName = entry.name
@@ -288,17 +413,46 @@ local function RenderQueueEntries(entries, showElapsed)
         row.nameText:SetText("|cffffd100" .. entry.name .. "|r")
 
         local data = entry.data
+        local detailHeight
         if data then
-            local elapsedPart = ""
+            row.detailText:SetText("")
+            row.detailText:Hide()
+
+            row.tankText:SetText(FormatRole("T", data.curT, data.totalT, data.needT))
+            row.healerText:SetText(FormatRole("H", data.curH, data.totalH, data.needH))
+            row.dpsText:SetText(FormatRole("D", data.curD, data.totalD, data.needD))
+            row.tankText:Show()
+            row.healerText:Show()
+            row.dpsText:Show()
+
+            local roleLineHeight = math.max(
+                detailFontSize,
+                row.tankText:GetStringHeight(),
+                row.healerText:GetStringHeight(),
+                row.dpsText:GetStringHeight()
+            )
+            detailHeight = roleLineHeight
+
             if showElapsed then
                 local ago = entry.previewElapsed or FormatElapsed(math.floor(now - data.updatedAt))
-                elapsedPart = string.format(" |cff888888(%s)|r", ago)
+                row.elapsedText:SetText(string.format("|cff888888(%s)|r", ago))
+                row.elapsedText:ClearAllPoints()
+                if layout.elapsedFitsInline then
+                    row.elapsedText:SetPoint("TOPRIGHT", row.nameText, "BOTTOMRIGHT", 0, -2)
+                    row.elapsedText:SetJustifyH("RIGHT")
+                    row.elapsedText:Show()
+                    detailHeight = math.max(detailHeight, row.elapsedText:GetStringHeight())
+                else
+                    row.elapsedText:SetPoint("TOPLEFT", row.nameText, "BOTTOMLEFT", QUEUE_ROW_INDENT, -(roleLineHeight + 4))
+                    row.elapsedText:SetPoint("TOPRIGHT", row.nameText, "BOTTOMRIGHT", 0, -(roleLineHeight + 4))
+                    row.elapsedText:SetJustifyH("LEFT")
+                    row.elapsedText:Show()
+                    detailHeight = roleLineHeight + 2 + math.max(detailFontSize, row.elapsedText:GetStringHeight())
+                end
+            else
+                row.elapsedText:SetText("")
+                row.elapsedText:Hide()
             end
-            row.detailText:SetText(string.format("%s  %s  %s%s",
-                FormatRole("T", data.curT, data.totalT, data.needT),
-                FormatRole("H", data.curH, data.totalH, data.needH),
-                FormatRole("D", data.curD, data.totalD, data.needD),
-                elapsedPart))
 
             local waitParts = {}
             if showWaitTime then
@@ -308,18 +462,35 @@ local function RenderQueueEntries(entries, showElapsed)
                 end
                 table.insert(waitParts, "|cff66ccffEst: " .. FormatWaitTime(est) .. "|r")
             end
-            if showQueuedTime and data.queuedTime and data.queuedTime >= 0 then
-                local inQueue = math.floor(data.queuedTime + (now - data.updatedAt))
+            if showQueuedTime and data.queuedAt and data.queuedAt > 0 then
+                local inQueue = math.max(0, math.floor(now - data.queuedAt))
                 table.insert(waitParts, "|cff66ccffIn Queue: " .. FormatWaitTime(inQueue) .. "|r")
             end
             row.waitText:SetText(table.concat(waitParts, "  "))
         else
+            row.tankText:SetText("")
+            row.healerText:SetText("")
+            row.dpsText:SetText("")
+            row.elapsedText:SetText("")
+            row.tankText:Hide()
+            row.healerText:Hide()
+            row.dpsText:Hide()
+            row.elapsedText:Hide()
+
             row.detailText:SetText("|cffaaaaaaWaiting for data...|r")
+            row.detailText:Show()
+            detailHeight = math.max(detailFontSize, row.detailText:GetStringHeight())
             row.waitText:SetText("")
         end
 
-        local textHeight = row.nameText:GetStringHeight() + row.detailText:GetStringHeight() + 12
-        if row.waitText:GetText() ~= "" then
+        local waitOffsetY = -(detailHeight + 4)
+        row.waitText:ClearAllPoints()
+        row.waitText:SetPoint("TOPLEFT", row.nameText, "BOTTOMLEFT", QUEUE_ROW_INDENT, waitOffsetY)
+        row.waitText:SetPoint("TOPRIGHT", row.nameText, "BOTTOMRIGHT", 0, waitOffsetY)
+
+        local textHeight = row.nameText:GetStringHeight() + detailHeight + 12
+        local waitStr = row.waitText:GetText()
+        if waitStr and waitStr ~= "" then
             textHeight = textHeight + row.waitText:GetStringHeight() + 2
         end
         local rowHeight = math.max(QUEUE_ROW_HEIGHT, textHeight)
@@ -343,13 +514,13 @@ local function ShowSamplePreview(showElapsed)
             curT = 2, totalT = 2, needT = 0,
             curH = 4, totalH = 5, needH = 1,
             curD = 15, totalD = 18, needD = 3,
-            avgWait = 487, myWait = 312, queuedTime = 154, updatedAt = GetTime(),
+            avgWait = 487, myWait = 312, queuedAt = GetTime() - 154, updatedAt = GetTime(),
         },
         {
             curT = 1, totalT = 1, needT = 0,
             curH = 0, totalH = 1, needH = 1,
             curD = 3, totalD = 3, needD = 0,
-            avgWait = 245, myWait = 180, queuedTime = 67, updatedAt = GetTime(),
+            avgWait = 245, myWait = 180, queuedAt = GetTime() - 67, updatedAt = GetTime(),
         },
     }
 
@@ -442,7 +613,8 @@ UpdateQueueDisplay = function()
                 needD = dpsNeeds,
                 avgWait = averageWait,
                 myWait = myWait,
-                queuedTime = queuedTime,
+                -- queuedTime is an absolute GetTime()-based timestamp of when the queue began, not a duration
+                queuedAt = queuedTime,
                 updatedAt = GetTime()
             }
             if instanceName and instanceName ~= "" then
