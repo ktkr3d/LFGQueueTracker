@@ -14,6 +14,8 @@ local DEFAULTS = {
     bgAlpha = 0.75,
     showBorder = true,
     showElapsed = true,
+    showWaitTime = true,
+    showQueuedTime = true,
     locked = false,
     trackRF = true,
     trackLFD = true,
@@ -44,14 +46,13 @@ frame:SetScript("OnDragStop", function(self)
 end)
 frame:Hide()
 
-local text = frame:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-text:SetPoint("TOPLEFT", 10, -10)
-text:SetWidth(DEFAULTS.width - 20)
-text:SetJustifyH("LEFT")
-
 local statsCache = {}
 local categoryFallbackCache = {}
 local isPreviewMode = false
+local queueRows = {}
+local QUEUE_ROW_HEIGHT = 40
+local QUEUE_ROW_SPACING = 2
+local UpdateQueueDisplay
 
 local HIDDEN_INSTANCE_TYPES = {
     raid = true,
@@ -67,18 +68,26 @@ local function ApplyLockState()
     frame:EnableMouse(not isLocked)
 end
 
+local function ApplyQueueRowFontSettings(row)
+    local db = LFGQueueTrackerDB or DEFAULTS
+    local fontPath, _, fontFlags = GameFontNormal:GetFont()
+    row.nameText:SetFont(fontPath, db.fontSize or DEFAULTS.fontSize, fontFlags)
+    local detailFontPath, _, detailFontFlags = GameFontHighlightSmall:GetFont()
+    row.detailText:SetFont(detailFontPath, math.max(8, (db.fontSize or DEFAULTS.fontSize) - 2), detailFontFlags)
+    row.waitText:SetFont(detailFontPath, math.max(8, (db.fontSize or DEFAULTS.fontSize) - 2), detailFontFlags)
+end
+
 local function ApplyVisualSettings()
     local db = LFGQueueTrackerDB or DEFAULTS
     local width = db.width or DEFAULTS.width
-    local fontSize = db.fontSize or DEFAULTS.fontSize
     local bgAlpha = (db.bgAlpha == nil) and DEFAULTS.bgAlpha or db.bgAlpha
     local showBorder = (db.showBorder == nil) and DEFAULTS.showBorder or db.showBorder
 
     frame:SetWidth(width)
-    text:SetWidth(width - 20)
-
-    local fontPath, _, fontFlags = GameFontNormal:GetFont()
-    text:SetFont(fontPath, fontSize, fontFlags)
+    for _, row in ipairs(queueRows) do
+        row:SetWidth(width - 10)
+        ApplyQueueRowFontSettings(row)
+    end
 
     if showBorder then
         frame:SetBackdrop({
@@ -118,6 +127,20 @@ local function FormatElapsed(seconds)
     end
 end
 
+local function FormatWaitTime(seconds)
+    if not seconds or seconds <= 0 then
+        return "?"
+    end
+    seconds = math.floor(seconds)
+    if seconds < 60 then
+        return string.format("%ds", seconds)
+    elseif seconds < 3600 then
+        return string.format("%dm %ds", math.floor(seconds / 60), seconds % 60)
+    else
+        return string.format("%dh %dm", math.floor(seconds / 3600), math.floor((seconds % 3600) / 60))
+    end
+end
+
 local function FormatRole(label, cur, total, need)
     if need > 0 then
         return string.format("|cffffffff%s: %d/%d|r |cffff4040(-%d)|r", label, cur, total, need)
@@ -126,22 +149,215 @@ local function FormatRole(label, cur, total, need)
     end
 end
 
-local function ShowSamplePreview(showElapsed)
-    local elapsedPart = showElapsed and " |cff888888(12s ago)|r" or ""
-    local previewText = string.format(
-        "|cffffd100Sample Raid Wing (Preview)|r%s\n  %s  %s  %s\n\n|cffffd100Sample Dungeon (Preview)|r%s\n  %s  %s  %s",
-        elapsedPart,
-        FormatRole("T", 2, 2, 0),
-        FormatRole("H", 4, 5, 1),
-        FormatRole("D", 15, 18, 3),
-        elapsedPart,
-        FormatRole("T", 1, 1, 0),
-        FormatRole("H", 0, 1, 1),
-        FormatRole("D", 3, 3, 0)
-    )
-    text:SetText(previewText)
-    frame:SetHeight(text:GetStringHeight() + 20)
+local function SaveFramePosition()
+    local point, _, relativePoint, xOfs, yOfs = frame:GetPoint()
+    LFGQueueTrackerDB.point = point
+    LFGQueueTrackerDB.relativePoint = relativePoint
+    LFGQueueTrackerDB.xOfs = xOfs
+    LFGQueueTrackerDB.yOfs = yOfs
+end
+
+local function OpenInstanceGuide(mapID, difficultyID)
+    if not mapID then
+        print("|cffff4040LFG Queue Tracker:|r Instance guide is unavailable for this queue.")
+        return
+    end
+
+    local loadAddon = C_AddOns and C_AddOns.LoadAddOn or LoadAddOn
+    if not loadAddon then
+        print("|cffff4040LFG Queue Tracker:|r Add-on loading is unavailable.")
+        return
+    end
+
+    local loaded, reason = loadAddon("Blizzard_EncounterJournal")
+    if not loaded then
+        print("|cffff4040LFG Queue Tracker:|r Could not load the Adventure Guide (" .. (reason or "unknown error") .. ").")
+        return
+    end
+    local getInstanceForMap = C_EncounterJournal and C_EncounterJournal.GetInstanceForGameMap or EJ_GetInstanceForMap
+    if not getInstanceForMap then
+        print("|cffff4040LFG Queue Tracker:|r Instance guide lookup is unavailable.")
+        return
+    end
+
+    local journalInstanceID = getInstanceForMap(mapID)
+    if not journalInstanceID then
+        print("|cffff4040LFG Queue Tracker:|r Could not find this instance in the Adventure Guide.")
+        return
+    end
+
+    if not EncounterJournal_OpenJournal then
+        print("|cffff4040LFG Queue Tracker:|r Adventure Guide navigation is unavailable.")
+        return
+    end
+
+    EncounterJournal_OpenJournal(difficultyID or 0, journalInstanceID)
+end
+
+local function ShowQueueMenu(row)
+    if not MenuUtil or not MenuUtil.CreateContextMenu then
+        print("|cffff4040LFG Queue Tracker:|r Context menus are unavailable in this client.")
+        return
+    end
+
+    local category = row.category
+    local dungeonID = row.dungeonID
+    local instanceName = row.instanceName
+    local mapID = row.mapID
+    local difficultyID = row.difficultyID
+
+    MenuUtil.CreateContextMenu(row, function(_, rootDescription)
+        rootDescription:CreateTitle(instanceName)
+        rootDescription:CreateButton("View Instance Guide", function()
+            OpenInstanceGuide(mapID, difficultyID)
+        end)
+        rootDescription:CreateButton("Leave Queue", function()
+            LeaveSingleLFG(category, dungeonID)
+            UpdateQueueDisplay()
+        end)
+    end)
+end
+
+local function CreateQueueRow(index)
+    local row = CreateFrame("Button", nil, frame)
+    row:SetHeight(QUEUE_ROW_HEIGHT)
+    row:EnableMouse(true)
+    row:RegisterForDrag("LeftButton")
+    row:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight", "ADD")
+
+    row.nameText = row:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    row.nameText:SetPoint("TOPLEFT", 5, -3)
+    row.nameText:SetPoint("TOPRIGHT", -5, 0)
+    row.nameText:SetJustifyH("LEFT")
+    row.nameText:SetJustifyV("TOP")
+    row.nameText:SetWordWrap(true)
+
+    row.detailText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    row.detailText:SetPoint("TOPLEFT", row.nameText, "BOTTOMLEFT", 0, -2)
+    row.detailText:SetPoint("TOPRIGHT", row.nameText, "BOTTOMRIGHT", 0, -2)
+    row.detailText:SetJustifyH("LEFT")
+    row.detailText:SetJustifyV("TOP")
+    row.detailText:SetWordWrap(true)
+
+    row.waitText = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    row.waitText:SetPoint("TOPLEFT", row.detailText, "BOTTOMLEFT", 0, -2)
+    row.waitText:SetPoint("TOPRIGHT", row.detailText, "BOTTOMRIGHT", 0, -2)
+    row.waitText:SetJustifyH("LEFT")
+    row.waitText:SetJustifyV("TOP")
+    row.waitText:SetWordWrap(true)
+    ApplyQueueRowFontSettings(row)
+
+    row:SetScript("OnMouseUp", function(self, button)
+        if button == "RightButton" and self.dungeonID then
+            ShowQueueMenu(self)
+        end
+    end)
+    row:SetScript("OnDragStart", function()
+        local db = LFGQueueTrackerDB or DEFAULTS
+        if not db.locked or isPreviewMode then
+            frame:StartMoving()
+        end
+    end)
+    row:SetScript("OnDragStop", function()
+        frame:StopMovingOrSizing()
+        SaveFramePosition()
+    end)
+
+    queueRows[index] = row
+    return row
+end
+
+local function RenderQueueEntries(entries, showElapsed)
+    local db = LFGQueueTrackerDB or DEFAULTS
+    local showWaitTime = (db.showWaitTime == nil) and DEFAULTS.showWaitTime or db.showWaitTime
+    local showQueuedTime = (db.showQueuedTime == nil) and DEFAULTS.showQueuedTime or db.showQueuedTime
+    local now = GetTime()
+    local yOffset = -10
+    local contentHeight = 0
+
+    for index, entry in ipairs(entries) do
+        local row = queueRows[index] or CreateQueueRow(index)
+        row:ClearAllPoints()
+        row:SetPoint("TOPLEFT", frame, "TOPLEFT", 5, yOffset)
+        row:SetWidth((LFGQueueTrackerDB.width or DEFAULTS.width) - 10)
+        row.category = entry.category
+        row.dungeonID = entry.dungeonID
+        row.instanceName = entry.name
+        row.mapID = entry.mapID
+        row.difficultyID = entry.difficultyID
+        row.nameText:SetText("|cffffd100" .. entry.name .. "|r")
+
+        local data = entry.data
+        if data then
+            local elapsedPart = ""
+            if showElapsed then
+                local ago = entry.previewElapsed or FormatElapsed(math.floor(now - data.updatedAt))
+                elapsedPart = string.format(" |cff888888(%s)|r", ago)
+            end
+            row.detailText:SetText(string.format("%s  %s  %s%s",
+                FormatRole("T", data.curT, data.totalT, data.needT),
+                FormatRole("H", data.curH, data.totalH, data.needH),
+                FormatRole("D", data.curD, data.totalD, data.needD),
+                elapsedPart))
+
+            local waitParts = {}
+            if showWaitTime then
+                local est = data.myWait
+                if not est or est <= 0 then
+                    est = data.avgWait
+                end
+                table.insert(waitParts, "|cff66ccffEst: " .. FormatWaitTime(est) .. "|r")
+            end
+            if showQueuedTime and data.queuedTime and data.queuedTime >= 0 then
+                local inQueue = math.floor(data.queuedTime + (now - data.updatedAt))
+                table.insert(waitParts, "|cff66ccffIn Queue: " .. FormatWaitTime(inQueue) .. "|r")
+            end
+            row.waitText:SetText(table.concat(waitParts, "  "))
+        else
+            row.detailText:SetText("|cffaaaaaaWaiting for data...|r")
+            row.waitText:SetText("")
+        end
+
+        local textHeight = row.nameText:GetStringHeight() + row.detailText:GetStringHeight() + 12
+        if row.waitText:GetText() ~= "" then
+            textHeight = textHeight + row.waitText:GetStringHeight() + 2
+        end
+        local rowHeight = math.max(QUEUE_ROW_HEIGHT, textHeight)
+        row:SetHeight(rowHeight)
+        row:Show()
+        yOffset = yOffset - rowHeight - QUEUE_ROW_SPACING
+        contentHeight = contentHeight + rowHeight
+    end
+
+    for index = #entries + 1, #queueRows do
+        queueRows[index]:Hide()
+    end
+
+    frame:SetHeight(20 + contentHeight + (math.max(0, #entries - 1) * QUEUE_ROW_SPACING))
     frame:Show()
+end
+
+local function ShowSamplePreview(showElapsed)
+    local sampleData = {
+        {
+            curT = 2, totalT = 2, needT = 0,
+            curH = 4, totalH = 5, needH = 1,
+            curD = 15, totalD = 18, needD = 3,
+            avgWait = 487, myWait = 312, queuedTime = 154, updatedAt = GetTime(),
+        },
+        {
+            curT = 1, totalT = 1, needT = 0,
+            curH = 0, totalH = 1, needH = 1,
+            curD = 3, totalD = 3, needD = 0,
+            avgWait = 245, myWait = 180, queuedTime = 67, updatedAt = GetTime(),
+        },
+    }
+
+    local entries = {
+        { name = "Sample Raid Wing (Preview)", data = sampleData[1], previewElapsed = "12s ago" },
+        { name = "Sample Dungeon (Preview)", data = sampleData[2], previewElapsed = "12s ago" },
+    }
+    RenderQueueEntries(entries, showElapsed)
 end
 
 local function GetEnabledCategories()
@@ -153,7 +369,7 @@ local function GetEnabledCategories()
     return cats
 end
 
-local function UpdateQueueDisplay()
+UpdateQueueDisplay = function()
     local db = LFGQueueTrackerDB or DEFAULTS
     local showElapsed = (db.showElapsed == nil) and DEFAULTS.showElapsed or db.showElapsed
     local trackedCategories = GetEnabledCategories()
@@ -166,12 +382,31 @@ local function UpdateQueueDisplay()
         if queuedList then
             for dungeonID, isQueued in pairs(queuedList) do
                 if isQueued then
-                    table.insert(allQueued, { category = category, dungeonID = dungeonID })
+                    local name, typeID, _, _, _, _, _, _, _, _, _, difficultyID, _, _, _, _, _, _, _, _, _, mapID = GetLFGDungeonInfo(dungeonID)
+                    table.insert(allQueued, {
+                        category = category,
+                        dungeonID = dungeonID,
+                        name = name or ("ID:" .. dungeonID),
+                        typeID = typeID,
+                        difficultyID = difficultyID,
+                        mapID = mapID,
+                    })
                     activeCategories[category] = true
                 end
             end
         end
     end
+
+    table.sort(allQueued, function(a, b)
+        local aName, bName = a.name:lower(), b.name:lower()
+        if aName == bName then
+            if a.category == b.category then
+                return a.dungeonID < b.dungeonID
+            end
+            return a.category < b.category
+        end
+        return aName < bName
+    end)
 
     if #allQueued == 0 then
         wipe(statsCache)
@@ -193,7 +428,7 @@ local function UpdateQueueDisplay()
 
     -- Cache stats by exact instance name AND as a category fallback (for Random queues)
     local function TryCacheStats(category, idArg)
-        local hasData, _, tankNeeds, healerNeeds, dpsNeeds, totalTanks, totalHealers, totalDPS, _, _, instanceName = GetLFGQueueStats(category, idArg)
+        local hasData, _, tankNeeds, healerNeeds, dpsNeeds, totalTanks, totalHealers, totalDPS, _, _, instanceName, averageWait, _, _, _, myWait, queuedTime = GetLFGQueueStats(category, idArg)
         if hasData and (totalTanks + totalHealers + totalDPS) > 0 then
             local entryData = {
                 curT = totalTanks - tankNeeds,
@@ -205,6 +440,9 @@ local function UpdateQueueDisplay()
                 curD = totalDPS - dpsNeeds,
                 totalD = totalDPS,
                 needD = dpsNeeds,
+                avgWait = averageWait,
+                myWait = myWait,
+                queuedTime = queuedTime,
                 updatedAt = GetTime()
             }
             if instanceName and instanceName ~= "" then
@@ -237,43 +475,16 @@ local function UpdateQueueDisplay()
         end
     end
 
-    local lines = {}
-    local now = GetTime()
-
     for _, entry in ipairs(allQueued) do
-        local name, typeID = GetLFGDungeonInfo(entry.dungeonID)
-        name = name or ("ID:" .. entry.dungeonID)
-
         -- Look up exact match first; fall back to category cache for Random queues
-        local data = statsCache[name]
-        if not data and (typeID == 6 or entry.category ~= CAT_RF) then
+        local data = statsCache[entry.name]
+        if not data and (entry.typeID == 6 or entry.category ~= CAT_RF) then
             data = categoryFallbackCache[entry.category]
         end
-
-        if data then
-            local elapsedPart = ""
-            if showElapsed then
-                local ago = FormatElapsed(math.floor(now - data.updatedAt))
-                elapsedPart = string.format(" |cff888888(%s)|r", ago)
-            end
-
-            local tStr = FormatRole("T", data.curT, data.totalT, data.needT)
-            local hStr = FormatRole("H", data.curH, data.totalH, data.needH)
-            local dStr = FormatRole("D", data.curD, data.totalD, data.needD)
-            table.insert(lines, string.format("|cffffd100%s|r%s\n  %s  %s  %s",
-                name, elapsedPart, tStr, hStr, dStr))
-        else
-            table.insert(lines, string.format("|cffffd100%s|r\n  |cffaaaaaaWaiting for data...|r", name))
-        end
+        entry.data = data
     end
 
-    if #lines > 0 then
-        text:SetText(table.concat(lines, "\n\n"))
-        frame:SetHeight(text:GetStringHeight() + 20)
-        frame:Show()
-    else
-        frame:Hide()
-    end
+    RenderQueueEntries(allQueued, showElapsed)
 end
 
 -- Standalone Options Window Setup
@@ -283,7 +494,7 @@ local function CreateOptionsWindow()
     if optionsFrame then return optionsFrame end
 
     optionsFrame = CreateFrame("Frame", "LFGQueueTrackerOptionsFrame", UIParent, "BasicFrameTemplateWithInset")
-    optionsFrame:SetSize(300, 495)
+    optionsFrame:SetSize(300, 570)
     optionsFrame:SetPoint("CENTER")
     optionsFrame:SetMovable(true)
     optionsFrame:EnableMouse(true)
@@ -342,16 +553,34 @@ local function CreateOptionsWindow()
         UpdateQueueDisplay()
     end)
 
-    -- 5. Track LFR Checkbox
+    -- 5. Show Estimated Wait Time Checkbox
+    local waitCheck = CreateFrame("CheckButton", "LFGQT_WaitCheck", optionsFrame, "InterfaceOptionsCheckButtonTemplate")
+    waitCheck:SetPoint("TOPLEFT", elapsedCheck, "BOTTOMLEFT", 0, -4)
+    waitCheck.Text:SetText("Show estimated wait time")
+    waitCheck:SetScript("OnClick", function(self)
+        LFGQueueTrackerDB.showWaitTime = self:GetChecked()
+        UpdateQueueDisplay()
+    end)
+
+    -- 6. Show Time In Queue Checkbox
+    local queuedCheck = CreateFrame("CheckButton", "LFGQT_QueuedCheck", optionsFrame, "InterfaceOptionsCheckButtonTemplate")
+    queuedCheck:SetPoint("TOPLEFT", waitCheck, "BOTTOMLEFT", 0, -4)
+    queuedCheck.Text:SetText("Show time in queue")
+    queuedCheck:SetScript("OnClick", function(self)
+        LFGQueueTrackerDB.showQueuedTime = self:GetChecked()
+        UpdateQueueDisplay()
+    end)
+
+    -- 7. Track LFR Checkbox
     local rfCheck = CreateFrame("CheckButton", "LFGQT_RFCheck", optionsFrame, "InterfaceOptionsCheckButtonTemplate")
-    rfCheck:SetPoint("TOPLEFT", elapsedCheck, "BOTTOMLEFT", 0, -10)
+    rfCheck:SetPoint("TOPLEFT", queuedCheck, "BOTTOMLEFT", 0, -10)
     rfCheck.Text:SetText("Track Raid Finder (LFR)")
     rfCheck:SetScript("OnClick", function(self)
         LFGQueueTrackerDB.trackRF = self:GetChecked()
         UpdateQueueDisplay()
     end)
 
-    -- 6. Track Dungeon Finder Checkbox
+    -- 8. Track Dungeon Finder Checkbox
     local lfdCheck = CreateFrame("CheckButton", "LFGQT_LFDCheck", optionsFrame, "InterfaceOptionsCheckButtonTemplate")
     lfdCheck:SetPoint("TOPLEFT", rfCheck, "BOTTOMLEFT", 0, -4)
     lfdCheck.Text:SetText("Track Dungeon Finder (LFD)")
@@ -360,7 +589,7 @@ local function CreateOptionsWindow()
         UpdateQueueDisplay()
     end)
 
-    -- 7. Track Scenario / Event Checkbox
+    -- 9. Track Scenario / Event Checkbox
     local scenarioCheck = CreateFrame("CheckButton", "LFGQT_ScenarioCheck", optionsFrame, "InterfaceOptionsCheckButtonTemplate")
     scenarioCheck:SetPoint("TOPLEFT", lfdCheck, "BOTTOMLEFT", 0, -4)
     scenarioCheck.Text:SetText("Track Event / Scenario")
@@ -369,7 +598,7 @@ local function CreateOptionsWindow()
         UpdateQueueDisplay()
     end)
 
-    -- 8. Font Size Slider
+    -- 10. Font Size Slider
     local fontSlider = CreateFrame("Slider", "LFGQT_FontSlider", optionsFrame, "OptionsSliderTemplate")
     fontSlider:SetPoint("TOPLEFT", scenarioCheck, "BOTTOMLEFT", 6, -24)
     fontSlider:SetWidth(248)
@@ -386,7 +615,7 @@ local function CreateOptionsWindow()
         UpdateQueueDisplay()
     end)
 
-    -- 9. Window Width Slider
+    -- 11. Window Width Slider
     local widthSlider = CreateFrame("Slider", "LFGQT_WidthSlider", optionsFrame, "OptionsSliderTemplate")
     widthSlider:SetPoint("TOPLEFT", fontSlider, "BOTTOMLEFT", 0, -34)
     widthSlider:SetWidth(248)
@@ -403,7 +632,7 @@ local function CreateOptionsWindow()
         UpdateQueueDisplay()
     end)
 
-    -- 10. Background Opacity Slider
+    -- 12. Background Opacity Slider
     local opacitySlider = CreateFrame("Slider", "LFGQT_OpacitySlider", optionsFrame, "OptionsSliderTemplate")
     opacitySlider:SetPoint("TOPLEFT", widthSlider, "BOTTOMLEFT", 0, -34)
     opacitySlider:SetWidth(248)
@@ -419,7 +648,7 @@ local function CreateOptionsWindow()
         ApplyVisualSettings()
     end)
 
-    -- 11. Reset Position Button
+    -- 13. Reset Position Button
     local resetBtn = CreateFrame("Button", nil, optionsFrame, "UIPanelButtonTemplate")
     resetBtn:SetPoint("BOTTOM", 0, 16)
     resetBtn:SetSize(150, 24)
@@ -439,6 +668,8 @@ local function CreateOptionsWindow()
         minimapCheck:SetChecked(not LFGQueueTrackerDB.minimap.hide)
         borderCheck:SetChecked(LFGQueueTrackerDB.showBorder)
         elapsedCheck:SetChecked(LFGQueueTrackerDB.showElapsed)
+        waitCheck:SetChecked(LFGQueueTrackerDB.showWaitTime)
+        queuedCheck:SetChecked(LFGQueueTrackerDB.showQueuedTime)
         rfCheck:SetChecked(LFGQueueTrackerDB.trackRF)
         lfdCheck:SetChecked(LFGQueueTrackerDB.trackLFD)
         scenarioCheck:SetChecked(LFGQueueTrackerDB.trackScenario)
