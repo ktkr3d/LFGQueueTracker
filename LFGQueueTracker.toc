@@ -1,7 +1,7 @@
 ## Interface: 120001
 ## Title: LFG Queue Tracker
 ## Author: ktkr3d
-## Version: v0.1.1
+## Version: @project-version@
 ## X-Source: https://github.com/ktkr3d/LFGQueueTracker
 ## Notes: Displays role counts and shortages for queued LFR, Dungeon Finder, and Event queues.
 ## SavedVariables: LFGQueueTrackerDB
